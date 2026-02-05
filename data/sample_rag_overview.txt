@@ -1,0 +1,21 @@
+# Sample Document 1: RAG Overview
+
+## What is RAG (Retrieval-Augmented Generation)?
+
+RAG is a technique that enhances large language models by retrieving relevant information from a knowledge base before generating responses. This approach grounds the model's output in factual data, reducing hallucinations.
+
+### Key Components of RAG:
+
+1. **Document Ingestion**: Loading and preprocessing documents (PDF, text, web pages)
+2. **Chunking**: Breaking documents into smaller pieces for efficient retrieval
+3. **Embedding**: Converting text chunks into numerical vectors
+4. **Vector Storage**: Storing embeddings in a database like FAISS or Pinecone
+5. **Retrieval**: Finding the most relevant chunks for a given query
+6. **Reranking**: Improving retrieval accuracy by reordering results
+7. **Generation**: Using retrieved context to generate accurate responses
+
+### Benefits of RAG:
+- Reduces hallucinations in LLM outputs
+- Provides up-to-date information beyond training data
+- Enables domain-specific knowledge integration
+- Improves factual accuracy of responses

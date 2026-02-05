@@ -1,0 +1,35 @@
+# Sample Document 3: Voice Agent Architecture
+
+## Building Voice-Enabled AI Agents
+
+A voice agent combines multiple components for natural interaction:
+
+### Speech-to-Text (ASR)
+- Converts spoken words to text
+- Real-time transcription
+- Example: NVIDIA Nemotron Speech ASR
+
+### Natural Language Understanding
+- Processes transcribed text
+- Extracts intent and entities
+- Routes to appropriate handlers
+
+### Retrieval-Augmented Generation (RAG)
+- Finds relevant context for queries
+- Grounds responses in factual data
+- Uses embedding and reranking models
+
+### Text-to-Speech (TTS)
+- Converts text responses to audio
+- Natural-sounding voice output
+- Supports multiple languages
+
+### Orchestration with LangGraph
+- Manages workflow between components
+- Handles state and context
+- Enables complex multi-step reasoning
+
+### Safety and Guardrails
+- Content filtering
+- PII detection
+- Appropriate response validation

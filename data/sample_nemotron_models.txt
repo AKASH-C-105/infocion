@@ -1,0 +1,27 @@
+# Sample Document 2: NVIDIA Nemotron Models
+
+## NVIDIA Nemotron Models for RAG
+
+NVIDIA provides specialized models optimized for RAG pipelines:
+
+### Embedding Model: llama-nemotron-embed-vl-1b-v2
+- 1 billion parameters
+- Supports text, images, and combined inputs
+- Optimized for fast vector generation
+- Available on HuggingFace
+
+### Reranking Model: llama-nemotron-rerank-vl-1b-v2
+- Improves retrieval accuracy by 6-7%
+- Multimodal: works with text and images
+- Refines initial search results
+
+### Vector Storage Options:
+- **FAISS**: Fast similarity search, CPU and GPU support
+- **ChromaDB**: Persistent storage with metadata
+- **Pinecone**: Cloud-hosted vector database
+
+### Best Practices:
+1. Use chunking with overlap for context continuity
+2. Always rerank after initial retrieval
+3. Consider hybrid search (keyword + semantic)
+4. Cache embeddings for frequently accessed documents
