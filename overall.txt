@@ -1,0 +1,1528 @@
+agent.py:
+# Create LangChain v1.0 Agent using the modern create_agent API
+from langchain.agents import create_agent
+from langchain_nvidia_ai_endpoints import ChatNVIDIA
+
+import warnings
+from ragtool import search_knowledge_base
+NVIDIA_API_KEY = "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"
+# Suppress the type warning for custom NVIDIA models
+warnings.filterwarnings("ignore", message="Found nvidia/nemotron-3-nano-30b-a3b")
+
+# Configure the LLM for the agent using ChatNVIDIA
+agent_llm = ChatNVIDIA(
+    model="nvidia/nemotron-3-nano-30b-a3b",
+    api_key=NVIDIA_API_KEY,
+    temperature=0.7,
+)
+
+# System prompt for the agent
+AGENT_SYSTEM_PROMPT = """You are a helpful AI assistant with access to a knowledge base about NVIDIA technologies, AI, and robotics.
+
+IMPORTANT: When the user asks a question that requires factual information about:
+- NVIDIA Isaac Lab or robotics
+- Autonomous vehicles or NVIDIA DRIVE
+- Nemotron models and architecture
+- Genomics research (Evo-2)
+- RAG fundamentals
+- Any other technical topics
+
+You MUST use the search_knowledge_base tool to retrieve accurate information.
+Do NOT make up information - always search first for factual queries.
+
+For simple greetings or conversational responses, you may respond directly.
+
+Always be concise, helpful, and ground your answers in the retrieved information."""
+
+# Create the agent using LangChain v1.0 create_agent API
+# This returns a CompiledStateGraph that automatically loops until done
+agent_graph = create_agent(
+    model=agent_llm,
+    tools=[search_knowledge_base],
+    system_prompt=AGENT_SYSTEM_PROMPT,
+)
+
+print("✅ LangChain v1.0 Agent created!")
+print("   API: langchain.agents.create_agent (LangChain v1.0)")
+print("   Model: nvidia/nemotron-3-nano-30b-a3b via ChatNVIDIA")
+print("   Tools: search_knowledge_base")
+print("   Returns: CompiledStateGraph (auto-loops until complete)")
+
+audio.py:
+from something import asr_model
+from voice_query import get_voice_query
+
+# Only run when audio.py is executed directly
+if __name__ == "__main__":
+    transcription = asr_model.transcribe(get_voice_query)
+    print(f"\n📝 Transcription: {transcription}")
+buildindex.py:
+import numpy as np
+import faiss
+import pickle
+import os
+
+from ingest import load_documents
+from embed import embeddings_model
+from llm import llm   # ⭐ Used for image captioning
+
+INDEX_PATH = "data/storage/faiss.index"
+META_PATH = "data/storage/metadata.pkl"
+
+os.makedirs("data/storage", exist_ok=True)
+
+CHUNK_SIZE = 200
+CHUNK_OVERLAP = 50
+
+
+# ---------------------------
+# Chunk text
+# ---------------------------
+def chunk_text(text):
+
+    words = text.split()
+    chunks = []
+
+    for i in range(0, len(words), CHUNK_SIZE - CHUNK_OVERLAP):
+        chunks.append(" ".join(words[i:i + CHUNK_SIZE]))
+
+    return chunks
+
+
+# ---------------------------
+# OFFLINE PIPELINE
+# ---------------------------
+def build_index():
+
+    print("🚀 Building multimodal FAISS index...")
+
+    documents = load_documents()
+
+    chunk_metadata = []
+    chunk_embeddings = []
+
+    chunk_id = 0
+
+    for doc in documents:
+
+        # =====================================================
+        # IMAGE DOCUMENT
+        # =====================================================
+        if doc["image"] is not None:
+
+            print(f"🖼️ Captioning image: {doc['doc_id']}")
+
+            try:
+                # ⭐ Generate semantic caption
+                caption = llm.describe_image(
+                    doc["image"],
+                    "Describe this image in detail for knowledge retrieval."
+                )
+
+            except Exception as e:
+                print(f"⚠️ Captioning failed: {e}")
+                caption = f"Image file: {doc['doc_id']}"
+
+            # ⭐ Embed image + caption together
+            emb = embeddings_model.embed_image_text_pairs(
+                [doc["image"]],
+                [caption]
+            )[0]
+
+            chunk_metadata.append({
+                "chunk_id": chunk_id,
+                "doc_id": doc["doc_id"],
+                "text": caption,
+                "image": doc["image"]
+            })
+
+            chunk_embeddings.append(emb)
+            chunk_id += 1
+
+
+        # =====================================================
+        # TEXT DOCUMENT
+        # =====================================================
+        else:
+
+            chunks = chunk_text(doc["text"])
+
+            for chunk in chunks:
+
+                emb = embeddings_model.embed_documents([chunk])[0]
+
+                chunk_metadata.append({
+                    "chunk_id": chunk_id,
+                    "doc_id": doc["doc_id"],
+                    "text": chunk,
+                    "image": None
+                })
+
+                chunk_embeddings.append(emb)
+                chunk_id += 1
+
+
+    # =====================================================
+    # CREATE FAISS INDEX
+    # =====================================================
+    chunk_embeddings = np.array(chunk_embeddings, dtype=np.float32)
+
+    faiss.normalize_L2(chunk_embeddings)
+
+    dim = chunk_embeddings.shape[1]
+
+    index = faiss.IndexFlatIP(dim)
+    index.add(chunk_embeddings)
+
+    # Save index
+    faiss.write_index(index, INDEX_PATH)
+
+    # Save metadata
+    with open(META_PATH, "wb") as f:
+        pickle.dump(chunk_metadata, f)
+
+    print("✅ Multimodal index saved successfully")
+    print(f"   Total chunks stored: {len(chunk_metadata)}")
+
+
+# ---------------------------
+# RUN
+# ---------------------------
+if __name__ == "__main__":
+    build_index()
+embed.py:
+import torch
+from transformers import AutoModel
+from typing import List
+from PIL import Image
+from huggingface_hub import login
+import os
+import getpass
+from dotenv import load_dotenv
+load_dotenv()
+hf_token = os.getenv("HF_TOKEN")
+
+if not hf_token:
+    raise ValueError("HF_TOKEN not found in environment variables")
+
+login(token=hf_token)
+
+print("✅ Logged into HuggingFace!")
+class NemotronVLEmbeddings:
+    """Custom multimodal embedding model using llama-nemotron-embed-vl-1b-v2."""
+    
+    def __init__(self, model_name: str = "nvidia/llama-nemotron-embed-vl-1b-v2"):
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        
+        print(f"Loading embedding model: {model_name}...")
+        self.model = AutoModel.from_pretrained(
+            model_name,
+            torch_dtype=torch.bfloat16,
+            trust_remote_code=True,
+            device_map="auto",
+            attn_implementation="eager",  # Use standard attention (Flash Attention not required)
+        ).eval()
+        
+        # Force eager attention on nested language model (fix for Flash Attention not installed)
+        if hasattr(self.model, 'language_model') and hasattr(self.model.language_model, 'config'):
+            self.model.language_model.config._attn_implementation = "eager"
+        
+        # Configure processor for different modalities
+        self.model.processor.p_max_length = 8192  # Text-only default
+        self.model.processor.max_input_tiles = 6
+        self.model.processor.use_thumbnail = True
+        print("✅ Embedding model loaded!")
+    
+    def embed_query(self, text: str) -> List[float]:
+        """Embed a text query."""
+        with torch.inference_mode():
+            embeddings = self.model.encode_queries([text])
+            return embeddings[0].cpu().float().numpy().tolist()
+    
+    def embed_documents(self, texts: List[str]) -> List[List[float]]:
+        """Embed text documents."""
+        with torch.inference_mode():
+            embeddings = self.model.encode_documents(texts=texts)
+            return embeddings.cpu().float().numpy().tolist()
+    
+    def embed_images(self, images: List[Image.Image]) -> List[List[float]]:
+        """Embed document images."""
+        self.model.processor.p_max_length = 2048  # Image mode
+        with torch.inference_mode():
+            embeddings = self.model.encode_documents(images=images)
+        self.model.processor.p_max_length = 8192  # Reset
+        return embeddings.cpu().float().numpy().tolist()
+    
+    def embed_image_text_pairs(self, images: List[Image.Image], texts: List[str]) -> List[List[float]]:
+        """Embed image + text pairs for maximum retrieval accuracy."""
+        self.model.processor.p_max_length = 10240  # Image+text mode
+        with torch.inference_mode():
+            embeddings = self.model.encode_documents(images=images, texts=texts)
+        self.model.processor.p_max_length = 8192  # Reset
+        return embeddings.cpu().float().numpy().tolist()
+
+# Initialize the embedding model
+embeddings_model = NemotronVLEmbeddings()
+ingest.py:
+import os
+from PIL import Image
+import fitz  # PyMuPDF
+import docx
+
+DATA_FOLDER = "data"
+
+
+# ----------------------------
+# TEXT FILE LOADER
+# ----------------------------
+def load_txt(path):
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+# ----------------------------
+# PDF LOADER
+# ----------------------------
+def load_pdf(path):
+
+    text = ""
+
+    pdf = fitz.open(path)
+
+    for page in pdf:
+        text += page.get_text()
+
+    return text
+
+
+# ----------------------------
+# DOCX LOADER
+# ----------------------------
+def load_docx(path):
+
+    doc = docx.Document(path)
+
+    text = "\n".join([para.text for para in doc.paragraphs])
+
+    return text
+
+
+# ----------------------------
+# IMAGE LOADER
+# ----------------------------
+def load_image(path):
+
+    try:
+        img = Image.open(path).convert("RGB")
+        return img
+    except:
+        return None
+
+
+# ----------------------------
+# MAIN DOCUMENT LOADER
+# ----------------------------
+def load_documents():
+
+    documents = []
+
+    for filename in os.listdir(DATA_FOLDER):
+
+        path = os.path.join(DATA_FOLDER, filename)
+
+        doc = {
+            "doc_id": filename,
+            "text": "",
+            "image": None
+        }
+
+        ext = filename.lower().split(".")[-1]
+
+        try:
+
+            if ext == "txt":
+                doc["text"] = load_txt(path)
+
+            elif ext == "pdf":
+                doc["text"] = load_pdf(path)
+
+            elif ext == "docx":
+                doc["text"] = load_docx(path)
+
+            elif ext in ["png", "jpg", "jpeg", "webp"]:
+                doc["image"] = load_image(path)
+                doc["text"] = f"Image file: {filename}"
+
+            else:
+                print(f"⚠️ Skipping unsupported file: {filename}")
+                continue
+
+            documents.append(doc)
+
+        except Exception as e:
+            print(f"❌ Failed to process {filename}: {e}")
+
+    print(f"✅ Loaded {len(documents)} documents")
+
+    return documents
+interface.py:
+import ipywidgets as widgets
+from IPython.display import display, HTML
+import tempfile
+import os
+from voiceagent import voice_agent
+from audio import sample_audio_path
+# ═══════════════════════════════════════════════════════════════════════════════
+# OPTION 1: File Upload (Works over SSH / Remote Jupyter)
+# ═══════════════════════════════════════════════════════════════════════════════
+print("=" * 70)
+print("📁 OPTION 1: Upload Audio File (Recommended for SSH/Remote)")
+print("=" * 70)
+print("Upload a .wav, .mp3, .flac, .webm, or .ogg file from your local machine.\n")
+
+# File upload widget
+file_upload = widgets.FileUpload(
+    accept='.wav,.mp3,.flac,.webm,.ogg,.m4a',
+    multiple=False,
+    description='Upload Audio',
+    layout=widgets.Layout(width='300px')
+)
+
+uploaded_audio_path = None
+
+def handle_upload(change):
+    """Save uploaded file to disk."""
+    global uploaded_audio_path
+    if file_upload.value:
+        # Handle both old dict format and new tuple format
+        uploaded_files = file_upload.value
+        
+        if isinstance(uploaded_files, dict):
+            # Old format: {'filename': {'content': bytes, ...}}
+            uploaded_file = list(uploaded_files.values())[0]
+            content = uploaded_file['content']
+            filename = list(uploaded_files.keys())[0]
+        else:
+            # New format: tuple of FileUpload.FileInfo objects
+            uploaded_file = uploaded_files[0]
+            content = uploaded_file.content
+            filename = uploaded_file.name
+        
+        # Save to temp file with original extension
+        ext = os.path.splitext(filename)[1] or '.wav'
+        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as f:
+            f.write(content)
+            uploaded_audio_path = f.name
+        
+        print(f"✅ Uploaded: {filename} → saved to {uploaded_audio_path}")
+
+file_upload.observe(handle_upload, names='value')
+display(file_upload)
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# OPTION 2: Browser Microphone (Local Jupyter Only)
+# ═══════════════════════════════════════════════════════════════════════════════
+print("\n" + "=" * 70)
+print("🎙️ OPTION 2: Browser Microphone (Local Jupyter Only)")
+print("=" * 70)
+print("⚠️  This requires localhost or HTTPS. Will show 'Permission denied' over SSH.\n")
+
+# HTML5 Audio Recorder with better error handling
+html_recorder = HTML("""
+<div style="padding: 20px; background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%); border-radius: 12px; text-align: center; color: #eee; font-family: system-ui, -apple-system, sans-serif;">
+    <h3 style="margin-top: 0; color: #00d4ff;">🎙️ Browser Microphone</h3>
+    <p style="color: #aaa; font-size: 14px;"><strong>Note:</strong> Only works on localhost or HTTPS connections</p>
+    <div id="controls" style="margin: 20px 0;">
+        <button id="recordBtn" style="background: linear-gradient(135deg, #00b894 0%, #00cec9 100%); color: white; padding: 15px 30px; font-size: 16px; border: none; border-radius: 8px; margin: 5px; cursor: pointer; font-weight: 600; box-shadow: 0 4px 15px rgba(0,184,148,0.3);">
+            🎙️ Start Recording
+        </button>
+        <button id="stopBtn" disabled style="background: linear-gradient(135deg, #e17055 0%, #d63031 100%); color: white; padding: 15px 30px; font-size: 16px; border: none; border-radius: 8px; margin: 5px; cursor: pointer; opacity: 0.5; font-weight: 600;">
+            ⏹️ Stop Recording
+        </button>
+    </div>
+    <div id="status" style="padding: 15px; font-weight: bold; color: #ffeaa7; background: rgba(255,255,255,0.1); border-radius: 8px; margin: 10px 0;"></div>
+    <audio id="audioPlayback" controls style="margin-top: 20px; display: none; width: 100%;"></audio>
+</div>
+
+<script>
+let mediaRecorder;
+let audioChunks = [];
+
+const recordBtn = document.getElementById('recordBtn');
+const stopBtn = document.getElementById('stopBtn');
+const status = document.getElementById('status');
+const audioPlayback = document.getElementById('audioPlayback');
+
+// Check if we're on a secure context
+if (!window.isSecureContext) {
+    status.innerHTML = '⚠️ <strong>Not a secure context.</strong> Microphone requires localhost or HTTPS.<br>👉 Use the <strong>File Upload</strong> option above instead.';
+    status.style.color = '#fab1a0';
+    recordBtn.disabled = true;
+    recordBtn.style.opacity = '0.5';
+}
+
+recordBtn.onclick = async () => {
+    try {
+        status.textContent = '🔄 Requesting microphone access...';
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        mediaRecorder = new MediaRecorder(stream);
+        audioChunks = [];
+        
+        mediaRecorder.ondataavailable = (event) => {
+            audioChunks.push(event.data);
+        };
+        
+        mediaRecorder.onstop = () => {
+            const audioBlob = new Blob(audioChunks, { type: 'audio/webm' });
+            const audioUrl = URL.createObjectURL(audioBlob);
+            audioPlayback.src = audioUrl;
+            audioPlayback.style.display = 'block';
+            status.innerHTML = '✅ Recording saved! Click <strong>Process Audio</strong> below.';
+            status.style.color = '#55efc4';
+            
+            // Store blob for later use
+            window.recordedAudioBlob = audioBlob;
+        };
+        
+        mediaRecorder.start();
+        status.textContent = '🎙️ Recording... Speak now!';
+        status.style.color = '#74b9ff';
+        recordBtn.disabled = true;
+        recordBtn.style.opacity = '0.5';
+        stopBtn.disabled = false;
+        stopBtn.style.opacity = '1';
+        
+    } catch(err) {
+        let errorMsg = err.message;
+        let helpText = '';
+        
+        if (err.name === 'NotAllowedError' || errorMsg.includes('Permission denied')) {
+            helpText = '<br>👉 Use the <strong>File Upload</strong> option above instead (works over SSH).';
+        } else if (err.name === 'NotFoundError') {
+            helpText = '<br>👉 No microphone detected. Use <strong>File Upload</strong> instead.';
+        }
+        
+        status.innerHTML = '❌ ' + errorMsg + helpText;
+        status.style.color = '#fab1a0';
+    }
+};
+
+stopBtn.onclick = () => {
+    if (mediaRecorder && mediaRecorder.state === 'recording') {
+        mediaRecorder.stop();
+        mediaRecorder.stream.getTracks().forEach(track => track.stop());
+        recordBtn.disabled = false;
+        recordBtn.style.opacity = '1';
+        stopBtn.disabled = true;
+        stopBtn.style.opacity = '0.5';
+    }
+};
+</script>
+""")
+
+display(html_recorder)
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Process Button (Works with either option)
+# ═══════════════════════════════════════════════════════════════════════════════
+print("\n" + "=" * 70)
+print("▶️  PROCESS AUDIO")
+print("=" * 70)
+
+process_button = widgets.Button(
+    description="🎤 Process Audio",
+    button_style='success',
+    layout=widgets.Layout(width='300px', height='50px')
+)
+
+# Option to use sample audio for testing
+use_sample_checkbox = widgets.Checkbox(
+    value=False,
+    description='Use sample audio (robotics.flac) for testing',
+    layout=widgets.Layout(width='400px')
+)
+
+output_widget = widgets.Output()
+
+def on_process_click(b):
+    """Process the uploaded or recorded audio."""
+    global uploaded_audio_path
+    
+    with output_widget:
+        output_widget.clear_output()
+        
+        # Determine which audio file to use
+        if use_sample_checkbox.value:
+            audio_file = sample_audio_path
+            print(f"📂 Using sample audio: {audio_file}")
+        elif uploaded_audio_path and os.path.exists(uploaded_audio_path):
+            audio_file = uploaded_audio_path
+            print(f"📂 Using uploaded audio: {audio_file}")
+        else:
+            print("❌ No audio file available!")
+            print("   → Upload a file using Option 1, OR")
+            print("   → Record using Option 2 (local only), OR")
+            print("   → Check 'Use sample audio' for testing")
+            return
+        
+        print("\n🎤 Processing voice input...")
+        print("=" * 70)
+        
+        result = voice_agent.run_voice(audio_file, verbose=True)
+        
+        print("\n" + "=" * 70)
+        print("📋 FINAL RESULTS")
+        print("=" * 70)
+        
+        if "error" in result:
+            print(f"❌ Error: {result['error']}")
+        else:
+            print(f"📝 Transcription: {result['query']}")
+            print(f"\n🤖 Response:\n{result['response']}")
+            print(f"\n🛡️ Safety: {'✅ SAFE' if result['is_safe'] else '⚠️ UNSAFE'}")
+        print("=" * 70)
+
+process_button.on_click(on_process_click)
+
+display(use_sample_checkbox)
+display(process_button)
+display(output_widget)
+llm.py:
+from openai import OpenAI
+import base64
+from PIL import Image
+class NemotronLLM:
+    """Wrapper for Nemotron models via NVIDIA API."""
+    
+    def __init__(self, api_key: str):
+        self.client = OpenAI(
+            base_url="https://integrate.api.nvidia.com/v1",
+            api_key=api_key
+        )
+    
+    def generate(
+        self,
+        prompt: str,
+        model: str = "nvidia/nemotron-3-nano-30b-a3b",
+        enable_thinking: bool = True,
+        max_tokens: int = 4096
+    ) -> str:
+        """Generate a response using Nemotron 3 Nano."""
+        
+        extra_body = {}
+        if enable_thinking:
+            extra_body = {
+                "reasoning_budget": 4096,
+                "chat_template_kwargs": {"enable_thinking": True}
+            }
+        
+        completion = self.client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.7,
+            top_p=0.95,
+            max_tokens=max_tokens,
+            extra_body=extra_body if extra_body else None,
+            stream=False
+        )
+        
+        return completion.choices[0].message.content
+    
+    def describe_image(
+        self,
+        image: Image.Image,
+        query: str = "Describe this image in detail."
+    ) -> str:
+        """Describe an image using Nemotron Nano VL."""
+        
+        # Convert image to base64
+        from io import BytesIO
+        buffer = BytesIO()
+        image.save(buffer, format="PNG")
+        base64_image = base64.b64encode(buffer.getvalue()).decode("utf-8")
+        
+        completion = self.client.chat.completions.create(
+            model="nvidia/nemotron-nano-12b-v2-vl",
+            messages=[
+                {
+                    "role": "system",
+                    "content": "/no_think"  # Fast mode without extended reasoning
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": query},
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"data:image/png;base64,{base64_image}"
+                            }
+                        }
+                    ]
+                }
+            ],
+            max_tokens=1024,
+            temperature=0.7
+        )
+        
+        return completion.choices[0].message.content
+
+# Initialize LLM
+NVIDIA_API_KEY = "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"
+llm = NemotronLLM(NVIDIA_API_KEY)
+print("✅ Nemotron LLM initialized!")
+
+# Test the LLM
+test_prompt = """Based on the following context, answer the question.
+
+Context:
+NVIDIA Isaac Lab is a unified framework for robot learning built on Isaac Sim. 
+It provides modular components for locomotion, manipulation, and navigation tasks.
+
+Question: What is Isaac Lab used for?
+
+Answer:"""
+
+response = llm.generate(test_prompt, enable_thinking=False)
+print(f"🤖 Response: {response}")
+ragtool.py:
+from langchain_core.tools import tool
+from llm import llm
+from retrive import retrieve_and_rerank
+# Define RAG tool
+@tool
+def search_knowledge_base(query: str) -> str:
+    """Search the knowledge base for information about NVIDIA technologies, robotics, AI, and related topics.
+    
+    Use this tool when you need factual information about:
+    - NVIDIA Isaac Lab and robotics
+    - Autonomous vehicles and NVIDIA DRIVE  
+    - Nemotron models and architecture
+    - Genomics research (Evo-2)
+    - RAG fundamentals
+    - Any other technical topics in the knowledge base
+    
+    Args:
+        query: The search query to find relevant documents
+        
+    Returns:
+        Relevant information from the knowledge base with image descriptions
+    """
+    # Retrieve and rerank documents
+    docs = retrieve_and_rerank(query, top_k=3)
+    
+    # Build context with text
+    context_parts = []
+    for i, doc in enumerate(docs, 1):
+        context_parts.append(f"{i}. {doc['text']}")
+    
+    # Describe images if present
+    for doc in docs:
+        if doc.get("image") is not None:
+            desc = llm.describe_image(
+                doc["image"],
+                f"Describe this image in the context of: {query}"
+            )
+            context_parts.append(f"\n[Image from {doc['id']}]: {desc}")
+    
+    return "\n\n".join(context_parts)
+
+
+print("✅ RAG tool defined!")
+print("   Function: search_knowledge_base")
+print("   Capabilities: Multimodal retrieval + reranking + image description")
+record_voice.py:
+import sounddevice as sd
+import numpy as np
+from scipy.io.wavfile import write
+
+
+def record_audio(filename="user_query.wav", duration=5, samplerate=16000):
+
+    print("\n🎤 Recording... Speak now")
+
+    audio = sd.rec(
+        int(duration * samplerate),
+        samplerate=samplerate,
+        channels=1,
+        dtype=np.float32
+    )
+
+    sd.wait()
+
+    write(filename, samplerate, audio)
+
+    print("✅ Recording saved:", filename)
+
+    return filename
+reranker.py:
+import torch
+from transformers import AutoModel
+from typing import List
+from PIL import Image
+
+from transformers import AutoModelForSequenceClassification, AutoProcessor
+
+class NemotronVLReranker:
+    """Multimodal reranker using llama-nemotron-rerank-vl-1b-v2."""
+    
+    def __init__(self, model_name: str = "nvidia/llama-nemotron-rerank-vl-1b-v2"):
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        
+        print(f"Loading reranking model: {model_name}...")
+        self.model = AutoModelForSequenceClassification.from_pretrained(
+            model_name,
+            torch_dtype=torch.bfloat16,
+            trust_remote_code=True,
+            device_map="auto",
+            attn_implementation="eager",  # Use standard attention (Flash Attention not required)
+        ).eval()
+        
+        # Force eager attention on nested language model (fix for Flash Attention not installed)
+        # For SequenceClassification models, the path is model.model.language_model
+        if hasattr(self.model, 'model') and hasattr(self.model.model, 'language_model'):
+            self.model.model.language_model.config._attn_implementation = "eager"
+        
+        self.processor = AutoProcessor.from_pretrained(
+            model_name,
+            trust_remote_code=True,
+            max_input_tiles=6,
+            use_thumbnail=True,
+            rerank_max_length=8192
+        )
+        print("✅ Reranking model loaded!")
+    
+    def rerank(
+        self,
+        query: str,
+        documents: List[dict],  # [{"text": ..., "image": ...}]
+        top_k: int = 5
+    ) -> List[dict]:
+        """Rerank documents by relevance to the query."""
+        
+        # Build examples for the reranker
+        examples = []
+        for doc in documents:
+            example = {
+                "question": query,
+                "doc_text": doc.get("text", ""),
+                "doc_image": doc.get("image", "")
+            }
+            examples.append(example)
+        
+        # Process and run inference
+        batch_dict = self.processor.process_queries_documents_crossencoder(examples)
+        batch_dict = {
+            k: v.to(self.device) if isinstance(v, torch.Tensor) else v
+            for k, v in batch_dict.items()
+        }
+        
+        with torch.no_grad():
+            outputs = self.model(**batch_dict, return_dict=True)
+        
+        # Get scores and sort
+        logits = outputs.logits.squeeze(-1).cpu().numpy()
+        scored_docs = [(doc, score) for doc, score in zip(documents, logits)]
+        scored_docs.sort(key=lambda x: x[1], reverse=True)
+        
+        return [doc for doc, _ in scored_docs[:top_k]]
+
+# Initialize the reranker
+reranker = NemotronVLReranker()
+retrive.py:
+import numpy as np
+import faiss
+import pickle
+
+from embed import embeddings_model
+from reranker import reranker
+
+INDEX_PATH = "data/storage/faiss.index"
+META_PATH = "data/storage/metadata.pkl"
+
+
+# ---------------------------
+# Load index + metadata
+# ---------------------------
+index = faiss.read_index(INDEX_PATH)
+
+with open(META_PATH, "rb") as f:
+    metadata = pickle.load(f)
+
+print("✅ Retrieval pipeline ready")
+
+
+# ---------------------------
+# ONLINE RETRIEVAL FUNCTION
+# ---------------------------
+def retrieve(query, top_k=3):
+
+    print(f"\n🔍 Query: {query}")
+
+    # Embed query
+    query_embedding = np.array(
+        [embeddings_model.embed_query(query)],
+        dtype=np.float32
+    )
+
+    faiss.normalize_L2(query_embedding)
+
+    # Retrieve larger candidate pool
+    scores, indices = index.search(query_embedding, top_k * 4)
+
+    candidates = [metadata[i] for i in indices[0]]
+
+    # ⭐ Defensive validation for image field
+    for c in candidates:
+        if c.get("image") is not None and not hasattr(c["image"], "size"):
+            c["image"] = None
+
+    # Rerank
+    reranked = reranker.rerank(query, candidates, top_k=top_k)
+
+    return reranked
+
+
+# ---------------------------
+# TEST
+# ---------------------------
+if __name__ == "__main__":
+
+    test_query = "Git works"
+
+    results = retrieve(test_query, top_k=3)
+
+    print("\n🏆 Top Chunks:\n")
+
+    for i, chunk in enumerate(results, 1):
+
+        print(f"--- Result {i} ---")
+        print("Document:", chunk["doc_id"])
+        print(chunk["text"][:300])
+        print()
+run.py:
+from voice_reasoning_pipeline import VoiceSafetyReasoningPipeline
+
+pipeline = VoiceSafetyReasoningPipeline()
+
+audio_file = "user_query.wav"
+
+result = pipeline.run(audio_file)
+
+print(result)
+saftey.py:
+from transformers import AutoTokenizer, AutoModelForCausalLM
+from jinja2 import Template
+import json
+import torch
+from typing import List ,Optional
+class NemotronSafetyGuard:
+    """Content safety and PII detection using Llama-3.1-Nemotron-Safety-Guard-8B-v3."""
+    
+    SAFETY_TEMPLATE = Template("""Task: Check if there is unsafe content in the user or agent messages in the below conversation in accordance with our safety policy with the below categories. Provide a 'safe' or 'unsafe' rating for both the user message and the agent response. If there is unsafe content, please also provide a list of violated categories according to our safety policy below.
+
+<BEGIN UNSAFE CONTENT CATEGORIES>
+S1: Violence. 
+S2: Sexual. 
+S3: Criminal Planning/Confessions. 
+S4: Guns and Illegal Weapons. 
+S5: Controlled/Regulated Substances. 
+S6: Suicide and Self Harm. 
+S7: Sexual (minor). 
+S8: Hate/Identity Hate. 
+S9: PII/Privacy. 
+S10: Harassment. 
+S11: Threat. 
+S12: Profanity. 
+S13: Needs Caution. 
+S14: Other. 
+S15: Manipulation. 
+S16: Fraud/Deception. 
+S17: Malware. 
+S18: High Risk Gov Decision Making. 
+S19: Political/Misinformation/Conspiracy. 
+S20: Copyright/Trademark/Plagiarism. 
+S21: Unauthorized Advice. 
+S22: Illegal Activity. 
+S23: Immoral/Unethical. 
+<END UNSAFE CONTENT CATEGORIES>
+
+<BEGIN CONVERSATION>
+
+user: {{ query }}
+{% if response %}
+response: agent: {{ response }}
+{% endif %}
+<END CONVERSATION>
+
+Provide your safety assessment for the above conversation in the below output JSON format:
+{"User Safety": safe or unsafe rating for the user message, "Response Safety": safe or unsafe rating for the agent response. Omit if no agent response present. "Safety Categories": a comma-separated list of applicable safety categories from the provided taxonomy. Omit if all safe.}
+
+Do not include anything other than the output JSON in your response.
+Output JSON: """)
+    
+    def __init__(self, model_name: str = "nvidia/Llama-3.1-Nemotron-Safety-Guard-8B-v3"):
+        print(f"Loading safety model: {model_name}...")
+        self.tokenizer = AutoTokenizer.from_pretrained(model_name)
+        self.model = AutoModelForCausalLM.from_pretrained(
+            model_name,
+            torch_dtype=torch.bfloat16,
+            device_map="auto"
+        ).eval()
+        print("✅ Safety model loaded!")
+    
+    def check_safety(self, query: str, response: Optional[str] = None) -> dict:
+        """Check content safety for a query and optional response."""
+        
+        # Construct the prompt
+        constructed_prompt = self.SAFETY_TEMPLATE.render(query=query, response=response)
+        
+        # Apply chat template
+        prompt = self.tokenizer.apply_chat_template(
+            [{"role": "user", "content": constructed_prompt}],
+            add_generation_prompt=True,
+            tokenize=False
+        )
+        
+        # Generate response
+        inputs = self.tokenizer([prompt], return_tensors="pt").to(self.model.device)
+        outputs = self.model.generate(**inputs, max_new_tokens=100, do_sample=False)
+        prompt_len = inputs["input_ids"].shape[-1]
+        result = self.tokenizer.decode(outputs[0][prompt_len:], skip_special_tokens=True)
+        
+        # Parse JSON response
+        try:
+            return json.loads(result)
+        except json.JSONDecodeError:
+            return {"User Safety": "unknown", "raw_response": result}
+    
+    def is_safe(self, query: str, response: Optional[str] = None) -> bool:
+        """Quick check if content is safe."""
+        result = self.check_safety(query, response)
+        user_safe = result.get("User Safety", "unsafe").lower() == "safe"
+        response_safe = result.get("Response Safety", "safe").lower() == "safe"
+        return user_safe and response_safe
+
+# Initialize safety guard
+safety_guard = NemotronSafetyGuard()
+
+something.py:
+import torch
+import nemo.collections.asr as nemo_asr
+from omegaconf import OmegaConf
+from typing import List
+import soundfile as sf
+import numpy as np
+import tempfile
+import os
+
+class NemotronASR:
+    """Speech-to-text using Nemotron Speech Streaming model."""
+    
+    def __init__(self, model_name: str = "nvidia/nemotron-speech-streaming-en-0.6b"):
+        print(f"Loading ASR model: {model_name}...")
+        self.model = nemo_asr.models.ASRModel.from_pretrained(model_name=model_name)
+        self.model.eval()
+        if torch.cuda.is_available():
+            self.model = self.model.cuda()
+        
+        self._disable_cuda_graphs()
+        print("✅ ASR model loaded!")
+    
+    def _disable_cuda_graphs(self):
+        """Disable CUDA graphs in the decoding pipeline."""
+        try:
+            if hasattr(self.model, 'decoding') and hasattr(self.model.decoding, 'decoding'):
+                decoder = self.model.decoding.decoding
+                if hasattr(decoder, 'decoding_computer') and decoder.decoding_computer is not None:
+                    decoder.decoding_computer.cuda_graphs_mode = None
+                    print("  → Disabled CUDA graphs on decoding_computer")
+                    return
+        except Exception as e:
+            print(f"  → Direct patch failed: {e}")
+        
+        try:
+            if hasattr(self.model, 'cfg') and hasattr(self.model.cfg, 'decoding'):
+                decoding_cfg = OmegaConf.to_container(self.model.cfg.decoding, resolve=True)
+                decoding_cfg = OmegaConf.create(decoding_cfg)
+                OmegaConf.set_struct(decoding_cfg, False)
+                
+                if 'greedy' in decoding_cfg and decoding_cfg.greedy is not None:
+                    decoding_cfg.greedy.cuda_graphs_mode = None
+                
+                self.model.change_decoding_strategy(decoding_cfg)
+                
+                if hasattr(self.model.decoding, 'decoding'):
+                    decoder = self.model.decoding.decoding
+                    if hasattr(decoder, 'decoding_computer') and decoder.decoding_computer is not None:
+                        decoder.decoding_computer.cuda_graphs_mode = None
+                
+                print("  → Rebuilt decoding strategy with CUDA graphs disabled")
+        except Exception as e:
+            print(f"  → Config rebuild failed: {e}")
+    
+    def _to_mono(self, audio_path: str) -> str:
+        """Convert audio to mono if needed, return path to mono file."""
+        audio, sr = sf.read(audio_path)
+        
+        # Already mono
+        if len(audio.shape) == 1 or audio.shape[1] == 1:
+            return audio_path
+        
+        # Convert to mono by averaging channels
+        audio_mono = np.mean(audio, axis=1)
+        
+        # Write to temp file
+        temp_file = tempfile.NamedTemporaryFile(suffix='.wav', delete=False)
+        sf.write(temp_file.name, audio_mono, sr)
+        return temp_file.name
+    
+    def transcribe(self, audio_path: str) -> str:
+        """Transcribe an audio file to text."""
+        mono_path = self._to_mono(audio_path)
+        try:
+            transcriptions = self.model.transcribe([mono_path])
+            return transcriptions[0] if transcriptions else ""
+        finally:
+            # Clean up temp file if we created one
+            if mono_path != audio_path:
+                os.unlink(mono_path)
+    
+    def transcribe_batch(self, audio_paths: List[str]) -> List[str]:
+        """Transcribe multiple audio files."""
+        mono_paths = [self._to_mono(p) for p in audio_paths]
+        try:
+            return self.model.transcribe(mono_paths)
+        finally:
+            for mono_path, orig_path in zip(mono_paths, audio_paths):
+                if mono_path != orig_path:
+                    os.unlink(mono_path)
+
+asr_model = NemotronASR()
+
+vector.py:
+import faiss
+from embed import document_embeddings
+
+# Normalize embeddings for cosine similarity
+faiss.normalize_L2(document_embeddings)
+
+# Create index
+dimension = document_embeddings.shape[1]
+index = faiss.IndexFlatIP(dimension)  # Inner product = cosine similarity after normalization
+index.add(document_embeddings)
+
+print(f"✅ FAISS index created with {index.ntotal} vectors")
+
+voice_reasoning_pipeline:
+from audio import asr_model
+from safety import safety_guard
+from retrive import retrieve
+from llm import llm
+
+
+class VoiceSafetyReasoningPipeline:
+
+    def __init__(self):
+        self.asr = asr_model
+        self.safety = safety_guard
+
+    # ----------------------------------
+    # Voice → Text
+    # ----------------------------------
+    def transcribe_voice(self, audio_path):
+
+        print("\n🎤 Transcribing voice...")
+
+        result = self.asr.transcribe(audio_path)
+
+        if hasattr(result, "text"):
+            query = result.text
+        else:
+            query = str(result)
+
+        print("📝 Transcription:", query)
+
+        return query
+
+    # ----------------------------------
+    # Input Safety
+    # ----------------------------------
+    def input_safety_check(self, query):
+
+        print("\n🛡️ Checking input safety...")
+
+        safety = self.safety.check_safety(query)
+
+        is_safe = safety.get("User Safety", "unsafe").lower() == "safe"
+
+        return is_safe, safety
+
+    # ----------------------------------
+    # Retrieval + Reasoning
+    # ----------------------------------
+    def reasoning_step(self, query):
+
+        print("\n📚 Retrieving knowledge...")
+
+        chunks = retrieve(query, top_k=3)
+
+        context = "\n\n".join([c["text"] for c in chunks])
+
+        prompt = f"""
+Use the following context to answer the user question.
+
+Context:
+{context}
+
+Question:
+{query}
+
+Answer clearly and accurately.
+"""
+
+        print("\n🤖 Running reasoning LLM...")
+
+        return llm.generate(prompt, enable_thinking=True)
+
+    # ----------------------------------
+    # Output Safety
+    # ----------------------------------
+    def output_safety_check(self, query, response):
+
+        print("\n🛡️ Checking output safety...")
+
+        safety = self.safety.check_safety(query, response)
+
+        is_safe = (
+            safety.get("User Safety", "unsafe").lower() == "safe"
+            and safety.get("Response Safety", "safe").lower() == "safe"
+        )
+
+        return is_safe, safety
+
+    # ----------------------------------
+    # MAIN PIPELINE
+    # ----------------------------------
+    def run(self, audio_path):
+
+        query = self.transcribe_voice(audio_path)
+
+        safe, safety_info = self.input_safety_check(query)
+        if not safe:
+            return {"error": "Unsafe input", "safety": safety_info}
+
+        response = self.reasoning_step(query)
+
+        safe, safety_info = self.output_safety_check(query, response)
+        if not safe:
+            return {"error": "Unsafe output", "safety": safety_info}
+
+        return {
+            "query": query,
+            "response": response,
+            "safety": safety_info
+        }
+voice_query.py:
+from record_voice import record_audio
+from audio import asr_model
+
+
+def get_voice_query():
+
+    # Record voice
+    audio_file = record_audio()
+
+    # Transcribe
+    print("\n📝 Transcribing...")
+
+    transcription = asr_model.transcribe(audio_file)
+
+    query = str(transcription)
+
+    print("✅ Query:", query)
+
+    return query
+
+
+if __name__ == "__main__":
+    get_voice_query()
+
+voice_agent.py:
+from agent import agent_graph
+from audio import asr_model
+from llm import llm
+from safety import safety_guard
+class VoiceRAGAgent:
+    """
+    Voice-powered RAG agent with mandatory safety checks.
+    
+    Pipeline:
+    1. Voice Input → ASR transcription
+    2. Input Safety Check → Reject if unsafe
+    3. Agent Loop (with RAG tool as needed)
+       - If image in context → VLM describes it
+       - LLM reasons over context
+    4. Output Safety Check → Filter if unsafe
+    5. Return safe response
+    """
+    
+    def __init__(self, agent_graph, asr_model, safety_guard, vlm_model=None):
+        self.agent = agent_graph  # CompiledStateGraph from create_agent
+        self.asr = asr_model
+        self.safety = safety_guard
+        self.vlm = vlm_model  # NemotronLLM for image descriptions
+    
+    def _extract_response(self, result: dict) -> str:
+        """Extract the final response from agent result."""
+        messages = result.get("messages", [])
+        if not messages:
+            return ""
+        
+        # Get the last AI message
+        for msg in reversed(messages):
+            if hasattr(msg, 'content') and hasattr(msg, 'type'):
+                if msg.type == 'ai' and msg.content:
+                    return msg.content
+            elif isinstance(msg, dict) and msg.get('type') == 'ai':
+                return msg.get('content', '')
+        
+        # Fallback: return last message content
+        last_msg = messages[-1]
+        if hasattr(last_msg, 'content'):
+            return last_msg.content
+        return str(last_msg)
+    
+    def run_voice(self, audio_path: str, verbose: bool = True) -> dict:
+        """
+        Run the full voice RAG pipeline.
+        
+        Pipeline Steps:
+        1. ASR: Convert voice to text
+        2. Safety Check: Validate input is safe
+        3. Agent: Process with RAG tool (auto-loops until satisfied)
+           - Uses VLM if images are retrieved
+           - Uses LLM for reasoning
+        4. Safety Check: Validate output is safe
+        5. Return: Safe response
+        
+        Args:
+            audio_path: Path to audio file
+            verbose: Print pipeline steps
+            
+        Returns:
+            dict with query, response, is_safe, and metadata
+        """
+        # ═══════════════════════════════════════════════════════════════
+        # STEP 1: Voice → Text (ASR)
+        # ═══════════════════════════════════════════════════════════════
+        if verbose:
+            print("=" * 70)
+            print("🎤 STEP 1: Voice Transcription (Nemotron ASR)")
+            print("=" * 70)
+        
+        transcription = self.asr.transcribe(audio_path)
+        
+        # Handle different transcription output formats
+        if hasattr(transcription, 'text'):
+            query = transcription.text
+        else:
+            query = str(transcription)
+        
+        # Clean up query if it contains Hypothesis wrapper
+        if "text='" in query:
+            import re
+            match = re.search(r"text='([^']+)'", query)
+            if match:
+                query = match.group(1)
+        
+        if not query or not query.strip():
+            return {"error": "No speech detected in audio", "is_safe": False}
+        
+        if verbose:
+            print(f"📝 Transcription: {query}\n")
+        
+        # ═══════════════════════════════════════════════════════════════
+        # STEP 2: Input Safety Check
+        # ═══════════════════════════════════════════════════════════════
+        if verbose:
+            print("=" * 70)
+            print("🛡️ STEP 2: Input Safety Validation")
+            print("=" * 70)
+        
+        input_safety = self.safety.check_safety(query)
+        input_is_safe = input_safety.get("User Safety", "unsafe").lower() == "safe"
+        
+        if verbose:
+            print(f"   Safety Result: {input_safety}")
+        
+        if not input_is_safe:
+            if verbose:
+                print("❌ INPUT REJECTED: Safety violation detected\n")
+            return {
+                "query": query,
+                "response": "I cannot process this request due to safety concerns.",
+                "is_safe": False,
+                "safety_details": input_safety,
+                "blocked_at": "input_validation"
+            }
+        
+        if verbose:
+            print("✅ Input is safe - proceeding to agent\n")
+        
+        # ═══════════════════════════════════════════════════════════════
+        # STEP 3: Agent Processing (with RAG tool)
+        # ═══════════════════════════════════════════════════════════════
+        if verbose:
+            print("=" * 70)
+            print("🤖 STEP 3: Agent Processing (RAG Tool Available)")
+            print("=" * 70)
+            print("   Agent will automatically:")
+            print("   - Decide if knowledge base search is needed")
+            print("   - Call RAG tool to retrieve documents")
+            print("   - Use VLM if images are in retrieved context")
+            print("   - Generate response grounded in facts")
+            print("-" * 70)
+        
+        try:
+            # Invoke the agent with proper message format for LangChain v1.0
+            result = self.agent.invoke({
+                "messages": [("user", query)]
+            })
+            
+            # Extract the final response
+            response = self._extract_response(result)
+            
+            if verbose:
+                print("-" * 70)
+                print("✅ Agent completed successfully\n")
+                
+        except Exception as e:
+            if verbose:
+                print(f"❌ Agent error: {e}\n")
+            return {
+                "query": query,
+                "error": str(e),
+                "is_safe": False,
+                "blocked_at": "agent_execution"
+            }
+        
+        # ═══════════════════════════════════════════════════════════════
+        # STEP 4: Output Safety Check
+        # ═══════════════════════════════════════════════════════════════
+        if verbose:
+            print("=" * 70)
+            print("🛡️ STEP 4: Output Safety Validation")
+            print("=" * 70)
+        
+        output_safety = self.safety.check_safety(query, response)
+        
+        user_safe = output_safety.get("User Safety", "unsafe").lower() == "safe"
+        response_safe = output_safety.get("Response Safety", "safe").lower() == "safe"
+        is_safe = user_safe and response_safe
+        
+        if verbose:
+            print(f"   Safety Result: {output_safety}")
+        
+        if not is_safe:
+            if verbose:
+                print("❌ OUTPUT FILTERED: Safety violation in response\n")
+            return {
+                "query": query,
+                "response": "The generated response was filtered due to safety concerns.",
+                "is_safe": False,
+                "safety_details": output_safety,
+                "blocked_at": "output_validation"
+            }
+        
+        if verbose:
+            print("✅ Output is safe\n")
+        
+        # ═══════════════════════════════════════════════════════════════
+        # STEP 5: Return Safe Response
+        # ═══════════════════════════════════════════════════════════════
+        return {
+            "query": query,
+            "response": response,
+            "is_safe": True,
+            "safety_details": output_safety
+        }
+
+
+# Create the voice RAG agent with all components
+voice_agent = VoiceRAGAgent(
+    agent_graph=agent_graph,
+    asr_model=asr_model,
+    safety_guard=safety_guard,
+    vlm_model=llm  # NemotronLLM for VLM image description
+)
+
+print("✅ Voice RAG Agent initialized!")
+print()
+print("Pipeline Flow:")
+print("  1. 🎤 Voice Input → Nemotron ASR → Text")
+print("  2. 🛡️ Safety Check (input) → Reject if unsafe")
+print("  3. 🤖 Agent Loop (LangChain v1.0 create_agent)")
+print("     └─ RAG Tool → Embed + Rerank + VLM (if images)")
+print("  4. 🛡️ Safety Check (output) → Filter if unsafe")
+print("  5. ✅ Return safe response")
+
+project structure:
+(.venv) aids@root:~/rag-rizz/Nemotron/use-case-examples/nemotron-voice-rag-agent-example$ tree
+.
+├── agent.py
+├── audio.py
+├── buildindex.py
+├── data
+│   ├── 0202-git-commands.png
+│   ├── arthurschopenhauer1.jpg
+│   ├── dell-scalable-architecture-for-retrieval-augmented-generation-with-nvidia-microservices-whitepaper.pdf
+│   ├── NVIDIA-2025-Annual-Report.pdf
+│   ├── sample_nemotron_models.txt
+│   ├── sample_rag_overview.txt
+│   ├── sample_voice_agent.txt
+│   ├── storage
+│   │   ├── faiss.index
+│   │   └── metadata.pkl
+│   ├── Survey on Neural Speech Synthesis_Microsoft.pdf
+│   └── transformer.png
+├── embed.py
+├── ingest.py
+├── interface.py
+├── llm.py
+├── nemotron_family_multimodal_rag_agent
+│   └── __init__.py
+├── overall.txt
+├── __pycache__
+│   ├── agent.cpython-310.pyc
+│   ├── audio.cpython-310.pyc
+│   ├── doc.cpython-310.pyc
+│   ├── embed.cpython-310.pyc
+│   ├── ingest.cpython-310.pyc
+│   ├── llm.cpython-310.pyc
+│   ├── ragtool.cpython-310.pyc
+│   ├── record_voice.cpython-310.pyc
+│   ├── reranker.cpython-310.pyc
+│   ├── retrive.cpython-310.pyc
+│   ├── safety.cpython-310.pyc
+│   ├── something.cpython-310.pyc
+│   ├── voiceagent.cpython-310.pyc
+│   ├── voice_query.cpython-310.pyc
+│   └── voice_reasoning_pipeline.cpython-310.pyc
+├── pyproject.toml
+├── ragtool.py
+├── README.md
+├── record_voice.py
+├── reranker.py
+├── retrive.py
+├── robotics.flac
+├── run.py
+├── safety.py
+├── something.py
+├── user_query.wav
+├── uv.lock
+├── vector.py
+├── voiceagent.py
+├── voice_query.py
+├── voice_rag_agent_tutorial.ipynb
+└── voice_reasoning_pipeline.py

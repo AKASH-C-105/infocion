@@ -49,7 +49,7 @@ def load_image(path):
     try:
         img = Image.open(path).convert("RGB")
         return img
-    except:
+    except():
         return None
 
 

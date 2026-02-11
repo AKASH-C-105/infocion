@@ -4,7 +4,6 @@ from typing import List
 from PIL import Image
 from huggingface_hub import login
 import os
-import getpass
 from dotenv import load_dotenv
 load_dotenv()
 hf_token = os.getenv("HF_TOKEN")
